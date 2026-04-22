@@ -47,8 +47,31 @@ extension JSONLayoutParser {
     struct AppGroupImageView: View {
         let fileName: String
         var resizable: Bool = false
-        @State private var image: UIImage?
-        
+        // PATCH: load synchronously in init so the image is present the
+        // moment the view is first rendered. The original plugin loaded
+        // async via .onAppear, which misses the tight snapshot window
+        // iOS uses for the compact Dynamic Island — the snapshot captured
+        // the gray fallback before the image could finish loading.
+        let image: UIImage?
+
+        init(fileName: String, resizable: Bool = false) {
+            self.fileName = fileName
+            self.resizable = resizable
+            self.image = AppGroupImageView.loadImageSync(fileName: fileName)
+        }
+
+        private static func loadImageSync(fileName: String) -> UIImage? {
+            guard let containerURL = FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: SharedDataManager.shared.appGroupIdentifier
+            ) else { return nil }
+            let imageURL = containerURL
+                .appendingPathComponent("LiveActivitiesImages")
+                .appendingPathComponent(fileName)
+            guard let data = try? Data(contentsOf: imageURL),
+                  let uiImage = UIImage(data: data) else { return nil }
+            return uiImage
+        }
+
         var body: some View {
             Group {
                 if let image = image {
@@ -62,23 +85,7 @@ extension JSONLayoutParser {
                             view.resizable()
                         }
                         .foregroundColor(.gray)
-                        .onAppear {
-                            loadImage()
-                        }
                 }
-            }
-        }
-        
-        private func loadImage() {
-            guard let containerURL = FileManager.default.containerURL(
-                forSecurityApplicationGroupIdentifier: SharedDataManager.shared.appGroupIdentifier
-            ) else { return }
-            
-            let imageURL = containerURL.appendingPathComponent("LiveActivitiesImages").appendingPathComponent(fileName)
-            
-            if let imageData = try? Data(contentsOf: imageURL),
-               let uiImage = UIImage(data: imageData) {
-                self.image = uiImage
             }
         }
     }

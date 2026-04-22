@@ -33,9 +33,7 @@ import ActivityKit
         behavior: String,
         data: [String: Any],
         staleDate: Date?,
-        relevanceScore: Double,
-        
-        
+        relevanceScore: Double
     ) throws -> String {
         let activityId = UUID().uuidString
         
@@ -84,21 +82,21 @@ import ActivityKit
         alertConfig: [String: Any]?,
         behavior: [String: Any]?
     ) async throws {
-        guard let activity = activities[activityId] else {
-            // If not found, try to retrieve from the system
+        // PATCH: same bug as endActivity — the original plugin returned
+        // silently after recovering the activity instead of falling
+        // through to actually update it. Now we resolve up-front.
+        var activity = activities[activityId]
+        if activity == nil {
             await syncExistingActivities()
-            
-            // Tentar novamente
-            guard activities[activityId] != nil else {
-                Logger.viewCycle.error("❌ Activity not found: \(activityId)")
-                Logger.viewCycle.error("📊 Available activities: \(self.activities.keys)")
-                throw LiveActivitiesError.activityNotFound
-            }
-            
-            return
+            activity = activities[activityId]
+        }
+        guard let activity = activity else {
+            Logger.viewCycle.error("❌ Activity not found: \(activityId)")
+            Logger.viewCycle.error("📊 Available activities: \(self.activities.keys)")
+            throw LiveActivitiesError.activityNotFound
         }
         
-        if let sharedDefaults = UserDefaults(suiteName: "group.\(Bundle.main.bundleIdentifier ?? "").LiveActivities") {
+        if let sharedDefaults = UserDefaults(suiteName: "group.\(Bundle.main.bundleIdentifier ?? "").liveactivities") {
             sharedDefaults.set(data, forKey: "\(activityId)_data")
         }
         
@@ -119,15 +117,25 @@ import ActivityKit
             )
         }
         
-        let updateContent = ActivityContent(state: contentState, staleDate: nil)
-        
-        
+        // PATCH: ActivityContent's two-arg init defaults relevanceScore
+        // to 0, which silently wiped the score we set at startActivity.
+        // After one update tick, all activities ended up with relevance 0
+        // and iOS sorted them by recency instead of priority. Preserve
+        // whatever score the activity currently has so the ordering
+        // established at startActivity sticks across updates.
+        let currentRelevance = activity.content.relevanceScore
+        let updateContent = ActivityContent(
+            state: contentState,
+            staleDate: nil,
+            relevanceScore: currentRelevance
+        )
+
         await activity.update(
             updateContent,
             alertConfiguration: alertConfiguration
         )
-        
-        Logger.viewCycle.error("✅ Updated activity: \(activityId)")
+
+        Logger.viewCycle.error("✅ Updated activity: \(activityId) (relevance: \(currentRelevance))")
     }
     
     @objc public func endActivity(
@@ -135,38 +143,43 @@ import ActivityKit
         finalData: [String: Any]?,
         behavior: [String: Any]?
     ) async throws {
-        guard let activity = activities[activityId] else {
-            // Tentar recuperar
+        // PATCH: the original plugin had a `return` inside the recovery
+        // branch that silently bailed out without ending the activity.
+        // That meant every cold-start purge was a no-op and stale Live
+        // Activities accumulated indefinitely. Now we resolve the
+        // activity up-front (recovering from the system if needed) and
+        // fall through to actually call activity.end(...).
+        var activity = activities[activityId]
+        if activity == nil {
             await syncExistingActivities()
-            guard let activity = activities[activityId] else {
-                throw LiveActivitiesError.activityNotFound
-            }
-            
-            return
+            activity = activities[activityId]
         }
-        
+        guard let activity = activity else {
+            throw LiveActivitiesError.activityNotFound
+        }
+
         // Limpar dados do App Group
-        if let sharedDefaults = UserDefaults(suiteName: "group.\(Bundle.main.bundleIdentifier ?? "").LiveActivities") {
+        if let sharedDefaults = UserDefaults(suiteName: "group.\(Bundle.main.bundleIdentifier ?? "").liveactivities") {
             sharedDefaults.removeObject(forKey: "\(activityId)_layout")
             sharedDefaults.removeObject(forKey: "\(activityId)_data")
         }
-        
+
         let finalContentState = finalData.map {
             DynamicActivityAttributes.ContentState(
                 data: $0.mapValues { AnyCodable($0) },
                 activityId: activityId
             )
         }
-        
+
         let finalContent: ActivityContent<DynamicActivityAttributes.ContentState>? = finalContentState.map {
             ActivityContent(state: $0, staleDate: nil)
         }
-        
+
         await activity.end(
             finalContent,
             dismissalPolicy: .default
         )
-        
+
         activities.removeValue(forKey: activityId)
         Logger.viewCycle.error("✅ Ended activity: \(activityId)")
     }
@@ -249,8 +262,11 @@ import ActivityKit
         withName name: String,
         compressionQuality: CGFloat = 0.8
     ) -> Bool {
+        // PATCH: the group suffix here must match SharedDataManager.shared.appGroupIdentifier
+        // (lowercase ".liveactivities") — the original plugin used ".liveactivities"
+        // which doesn't match any declared App Group.
         guard let containerURL = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: "group.\(Bundle.main.bundleIdentifier ?? "").LiveActivities"
+            forSecurityApplicationGroupIdentifier: "group.\(Bundle.main.bundleIdentifier ?? "").liveactivities"
         ) else {
             Logger.viewCycle.error("❌ Failed to get App Group container")
             return false
@@ -260,20 +276,11 @@ import ActivityKit
         let imagesDirectory = containerURL.appendingPathComponent("LiveActivitiesImages")
         try? FileManager.default.createDirectory(at: imagesDirectory, withIntermediateDirectories: true)
         
-        // Comprimir e salvar imagem
+        // Save image. PATCH: PNG is tried FIRST so transparent icons keep
+        // their alpha channel. The original plugin tried JPEG first, which
+        // flattens alpha to white and breaks logo-style assets on dark UIs.
         let imageURL = imagesDirectory.appendingPathComponent(name)
-        
-        // Tentar JPEG primeiro, depois PNG
-        if let jpegData = image.jpegData(compressionQuality: compressionQuality) {
-            do {
-                try jpegData.write(to: imageURL)
-                Logger.viewCycle.error("✅ Saved image: \(name) (\(jpegData.count) bytes)")
-                return true
-            } catch {
-                Logger.viewCycle.error("❌ Failed to save JPEG: \(error)")
-            }
-        }
-        
+
         if let pngData = image.pngData() {
             do {
                 try pngData.write(to: imageURL)
@@ -283,6 +290,17 @@ import ActivityKit
                 Logger.viewCycle.error("❌ Failed to save PNG: \(error)")
             }
         }
+
+        // JPEG fallback for images without alpha (smaller file size).
+        if let jpegData = image.jpegData(compressionQuality: compressionQuality) {
+            do {
+                try jpegData.write(to: imageURL)
+                Logger.viewCycle.error("✅ Saved JPEG image: \(name) (\(jpegData.count) bytes)")
+                return true
+            } catch {
+                Logger.viewCycle.error("❌ Failed to save JPEG: \(error)")
+            }
+        }
         
         return false
     }
@@ -290,7 +308,7 @@ import ActivityKit
     /// Remove uma imagem do App Group
     @objc public func removeImageFromLiveActivities(withName name: String) -> Bool {
         guard let containerURL = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: "group.\(Bundle.main.bundleIdentifier ?? "").LiveActivities"
+            forSecurityApplicationGroupIdentifier: "group.\(Bundle.main.bundleIdentifier ?? "").liveactivities"
         ) else {
             return false
         }
@@ -312,7 +330,7 @@ import ActivityKit
     /// Lista todas as imagens salvas no App Group
     @objc public func listSavedImages() -> [String] {
         guard let containerURL = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: "group.\(Bundle.main.bundleIdentifier ?? "").LiveActivities"
+            forSecurityApplicationGroupIdentifier: "group.\(Bundle.main.bundleIdentifier ?? "").liveactivities"
         ) else {
             return []
         }
@@ -320,8 +338,13 @@ import ActivityKit
         let imagesDirectory = containerURL.appendingPathComponent("LiveActivitiesImages")
         
         do {
+            // PATCH: saveImageForLiveActivities writes files using the exact
+            // `name` passed from JS (no extension appended). The original
+            // filter only kept .png/.jpg/.jpeg files, so listImages always
+            // returned [] even when saves succeeded, which was misleading
+            // during debugging. Return everything except dotfiles instead.
             let files = try FileManager.default.contentsOfDirectory(atPath: imagesDirectory.path)
-            return files.filter { $0.hasSuffix(".jpg") || $0.hasSuffix(".jpeg") || $0.hasSuffix(".png") }
+            return files.filter { !$0.hasPrefix(".") }
         } catch {
             return []
         }
@@ -330,7 +353,7 @@ import ActivityKit
     /// Limpa imagens antigas (mais de 7 dias)
     @objc public func cleanupOldImages() {
         guard let containerURL = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: "group.\(Bundle.main.bundleIdentifier ?? "").LiveActivities"
+            forSecurityApplicationGroupIdentifier: "group.\(Bundle.main.bundleIdentifier ?? "").liveactivities"
         ) else {
             return
         }
